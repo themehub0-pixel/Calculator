@@ -18,9 +18,15 @@ type Token =
   | { type: "comma" }
   | { type: "const"; value: string };
 
-// type guard for paren tokens
+// Type guards
 function isParenToken(token: Token): token is { type: "paren"; value: "(" | ")" } {
   return token.type === "paren";
+}
+function isFuncToken(token: Token): token is { type: "func"; value: string } {
+  return token.type === "func";
+}
+function isOpToken(token: Token): token is { type: "op"; value: string } {
+  return token.type === "op";
 }
 
 const FUNCTIONS: Record<string, { fn: (...args: number[]) => number; arity: number }> = {
@@ -59,7 +65,6 @@ function tokenize(expr: string): Token[] {
 
   while (i < s.length) {
     const ch = s[i];
-
     if (ch === " " || ch === "\t" || ch === "\n") {
       i++;
       continue;
@@ -68,9 +73,8 @@ function tokenize(expr: string): Token[] {
     if (isDigit(ch) || (ch === "." && isDigit(s[i + 1] || ""))) {
       let j = i;
       while (j < s.length && /[0-9.]/.test(s[j])) j++;
-      const numStr = s.slice(i, j);
-      const value = Number(numStr);
-      if (Number.isNaN(value)) throw new Error("Invalid number " + numStr);
+      const value = Number(s.slice(i, j));
+      if (Number.isNaN(value)) throw new Error("Invalid number " + s.slice(i, j));
       out.push({ type: "number", value });
       i = j;
       continue;
@@ -111,7 +115,7 @@ function tokenize(expr: string): Token[] {
   return out;
 }
 
-// Shunting-yard
+// Shunting-yard (RPN)
 function toRPN(tokens: Token[]): Token[] {
   const output: Token[] = [];
   const ops: Token[] = [];
@@ -122,29 +126,29 @@ function toRPN(tokens: Token[]): Token[] {
     const token = tokens[i];
 
     if (token.type === "number" || token.type === "const") output.push(token);
-    else if (token.type === "func") ops.push(token);
+    else if (isFuncToken(token)) ops.push(token);
     else if (token.type === "comma") {
-      while (ops.length && !(isParenToken(ops[ops.length - 1]) && ops[ops.length - 1].value === "(")) {
+      while (ops.length) {
+        const top = ops[ops.length - 1];
+        if (isParenToken(top) && top.value === "(") break;
         output.push(ops.pop()!);
       }
       if (!ops.length) throw new Error("Misplaced comma or parentheses");
-    } else if (token.type === "op") {
+    } else if (isOpToken(token)) {
       const op1 = token.value;
       const prev = tokens[i - 1];
       const isUnary =
         op1 === "-" &&
         (i === 0 ||
           (prev &&
-            (prev.type === "op" || (isParenToken(prev) && prev.value === "(") || prev.type === "comma" || prev.type === "func")));
-
+            (isOpToken(prev) || (isParenToken(prev) && prev.value === "(") || prev.type === "comma" || isFuncToken(prev))));
       if (isUnary) {
         ops.push({ type: "op", value: "u-" });
         continue;
       }
-
       while (ops.length) {
         const top = ops[ops.length - 1];
-        if (top.type !== "op") break;
+        if (!isOpToken(top)) break;
         const op2 = top.value;
         const p1 = prec[op1] ?? 0;
         const p2 = prec[op2] ?? 0;
@@ -154,14 +158,20 @@ function toRPN(tokens: Token[]): Token[] {
       }
       ops.push(token);
     } else if (isParenToken(token)) {
-      if (token.value === "(") ops.push(token);
-      else {
-        while (ops.length && !(isParenToken(ops[ops.length - 1]) && ops[ops.length - 1].value === "(")) {
+      if (token.value === "(") {
+        ops.push(token);
+      } else {
+        while (ops.length) {
+          const top = ops[ops.length - 1];
+          if (isParenToken(top) && top.value === "(") break;
           output.push(ops.pop()!);
         }
         if (!ops.length) throw new Error("Mismatched parentheses");
         ops.pop(); // pop '('
-        if (ops.length && ops[ops.length - 1].type === "func") output.push(ops.pop()!);
+        if (ops.length) {
+          const top = ops[ops.length - 1];
+          if (isFuncToken(top)) output.push(ops.pop()!);
+        }
       }
     }
   }
@@ -178,18 +188,15 @@ function toRPN(tokens: Token[]): Token[] {
 // Evaluate RPN
 function evalRPN(rpn: Token[]): number {
   const stack: number[] = [];
-
   for (const token of rpn) {
     if (token.type === "number") stack.push(token.value);
     else if (token.type === "const") stack.push(CONSTANTS[token.value]);
-    else if (token.type === "op") {
+    else if (isOpToken(token)) {
       const op = token.value;
       if (op === "u-") {
-        if (stack.length < 1) throw new Error("Unary minus with no operand");
         stack.push(-stack.pop()!);
         continue;
       }
-      if (stack.length < 2) throw new Error("Operator with insufficient operands");
       const b = stack.pop()!;
       const a = stack.pop()!;
       switch (op) {
@@ -200,15 +207,12 @@ function evalRPN(rpn: Token[]): number {
         case "%": stack.push(a % b); break;
         case "^": stack.push(Math.pow(a, b)); break;
       }
-    } else if (token.type === "func") {
+    } else if (isFuncToken(token)) {
       const meta = FUNCTIONS[token.value];
-      if (!meta) throw new Error("Unknown function " + token.value);
-      if (stack.length < meta.arity) throw new Error(`Function ${token.value} expects ${meta.arity} args`);
-      const args = new Array<number>(meta.arity).fill(0).map(() => stack.pop()!).reverse();
+      const args = Array(meta.arity).fill(0).map(() => stack.pop()!).reverse();
       stack.push(meta.fn(...args));
     }
   }
-
   if (stack.length !== 1) throw new Error("Invalid expression");
   return stack[0];
 }
@@ -216,12 +220,9 @@ function evalRPN(rpn: Token[]): number {
 // Top-level evaluation
 function evaluateExpression(expr: string): number {
   const cleaned = expr.replace(/\s+/g, "");
-  if (cleaned === "") throw new Error("Empty expression");
   const tokens = tokenize(cleaned);
   const rpn = toRPN(tokens);
-  const value = evalRPN(rpn);
-  if (!Number.isFinite(value)) throw new Error("Non-finite result");
-  return value;
+  return evalRPN(rpn);
 }
 
 // UI Component
@@ -244,7 +245,6 @@ export default function ScientificCalculatorPage() {
     if (val === "CLEAR") {
       setExpr("");
       setOutput("");
-      setError("");
       return;
     }
     if (val === "DEL") {
@@ -258,11 +258,8 @@ export default function ScientificCalculatorPage() {
     if (val === "=") {
       try {
         const valnum = evaluateExpression(expr);
-        const asStr = Number.isInteger(valnum)
-          ? String(valnum)
-          : String(Number(valnum.toPrecision(12)));
+        const asStr = Number.isInteger(valnum) ? String(valnum) : valnum.toPrecision(12);
         setOutput(asStr);
-        setError("");
       } catch (err: any) {
         setOutput("");
         setError(err.message || "Error");
@@ -275,9 +272,7 @@ export default function ScientificCalculatorPage() {
   return (
     <div className="min-h-screen flex items-center justify-center p-4 bg-gradient-to-b from-slate-900 to-slate-800">
       <div className="w-full max-w-2xl bg-slate-900/80 rounded-2xl p-6 shadow-xl">
-        <h2 className="text-center text-2xl font-semibold text-white mb-4">
-          Scientific Calculator
-        </h2>
+        <h2 className="text-center text-2xl font-semibold text-white mb-4">Scientific Calculator</h2>
 
         <div className="mb-3">
           <input
@@ -292,6 +287,7 @@ export default function ScientificCalculatorPage() {
           <div className="flex-1 p-3 rounded-md bg-slate-800 border border-slate-700 text-right">
             <div className="text-slate-400 text-sm">Result</div>
             <div className="text-lg text-emerald-400 font-mono">{output || "—"}</div>
+            {error && <div className="text-sm text-rose-400">{error}</div>}
           </div>
         </div>
 
@@ -311,7 +307,6 @@ export default function ScientificCalculatorPage() {
                 key={i}
                 onClick={() => onBtn(b)}
                 className={`${wide} ${special} py-3 rounded-md text-sm`}
-                title={b}
               >
                 {b}
               </button>
@@ -320,7 +315,7 @@ export default function ScientificCalculatorPage() {
         </div>
 
         <div className="mt-4 text-slate-400 text-sm text-center">
-          <strong>© {new Date().getFullYear()}</strong> Create by Md. Azim Uddin 
+          <strong>© {new Date().getFullYear()}</strong> Create by Md. Azim Uddin
         </div>
       </div>
     </div>
